@@ -1,0 +1,69 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{db}/documents {
+
+    match /groups/{gid} {
+      function uid() { return request.auth.uid; }
+      function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+      // Nobody can edit another person's record in "people"
+      function onlyMyRecord() {
+        return request.resource.data.people.diff(resource.data.people).affectedKeys().hasOnly([uid()]);
+      }
+
+      // Only people in the group can read it
+      allow read: if request.auth != null && uid() in resource.data.uids;
+
+      // Whoever makes a group live becomes its owner and only member
+      allow create: if request.auth != null
+        && request.resource.data.owner == uid()
+        && request.resource.data.uids == [uid()];
+
+      // Members can change the name, currency and so on
+      allow update: if request.auth != null
+        && uid() in resource.data.uids
+        && changed().hasOnly(['name', 'emoji', 'cur', 'simplify', 'updated', 'people'])
+        && onlyMyRecord();
+
+      // Joining: add only yourself, and only with the right invite key
+      allow update: if request.auth != null
+        && !(uid() in resource.data.uids)
+        && changed().hasOnly(['uids', 'people'])
+        && request.resource.data.uids == resource.data.uids.concat([uid()])
+        && onlyMyRecord()
+        && request.resource.data.people[uid()].key == resource.data.invite;
+
+      // Leaving: remove only yourself (the owner stops live sync instead)
+      allow update: if request.auth != null
+        && uid() in resource.data.uids
+        && uid() != resource.data.owner
+        && changed().hasOnly(['uids', 'people'])
+        && request.resource.data.uids == resource.data.uids.removeAll([uid()])
+        && onlyMyRecord();
+
+      // The owner can remove people and reset the invite, but not add anyone
+      allow update: if request.auth != null
+        && uid() == resource.data.owner
+        && changed().hasOnly(['uids', 'people', 'invite'])
+        && uid() in request.resource.data.uids
+        && resource.data.uids.hasAll(request.resource.data.uids);
+
+      allow delete: if request.auth != null && uid() == resource.data.owner;
+
+      match /items/{id} {
+        function group() { return get(/databases/$(db)/documents/groups/$(gid)).data; }
+        function valid() {
+          return request.resource.data.keys().hasOnly(['k', 'updated', 'd'])
+            && request.resource.data.updated is number
+            && request.resource.data.d is string
+            && request.resource.data.d.size() < 100000;
+        }
+        allow read: if request.auth != null && request.auth.uid in group().uids;
+        allow create: if request.auth != null && request.auth.uid in group().uids && valid();
+        // An older edit can never overwrite a newer one
+        allow update: if request.auth != null && request.auth.uid in group().uids && valid()
+          && request.resource.data.updated >= resource.data.updated;
+        allow delete: if request.auth != null && request.auth.uid == group().owner;
+      }
+    }
+  }
+}
